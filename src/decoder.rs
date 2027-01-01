@@ -32,12 +32,12 @@ pub fn decode_pam<R: Read>(reader: &mut R) -> Result<PamInfo> {
         reader.read_u16::<LE>()? as f64 / TWIPS,
         reader.read_u16::<LE>()? as f64 / TWIPS,
     ];
-    let images = (0..length(reader, "images")?)
-        .map(|i| image(reader, version).map_err(|e| e.at(format!("images[{i}]"))))
-        .collect::<Result<_>>()?;
-    let sprites = (0..length(reader, "sprites")?)
-        .map(|i| sprite(reader, version).map_err(|e| e.at(format!("sprites[{i}]"))))
-        .collect::<Result<_>>()?;
+    let images = records("images", length(reader, "images")?, || {
+        image(reader, version)
+    })?;
+    let sprites = records("sprites", length(reader, "sprites")?, || {
+        sprite(reader, version)
+    })?;
     let has_main = version <= 3
         || match reader.read_u8()? {
             0 => false,
@@ -63,6 +63,20 @@ pub fn decode_pam<R: Read>(reader: &mut R) -> Result<PamInfo> {
     };
     pam.validate()?;
     Ok(pam)
+}
+
+// The wire counts are bounded. Collecting a fallible iterator loses its
+// exact lower bound and otherwise over-allocates every per-frame move list.
+fn records<T>(
+    field: &'static str,
+    count: usize,
+    mut read: impl FnMut() -> Result<T>,
+) -> Result<Vec<T>> {
+    let mut entries = Vec::with_capacity(count);
+    for i in 0..count {
+        entries.push(read().map_err(|e| e.at(format!("{field}[{i}]")))?);
+    }
+    Ok(entries)
 }
 
 fn length(reader: &mut impl Read, field: &'static str) -> Result<usize> {
@@ -148,7 +162,7 @@ fn sprite(reader: &mut impl Read, version: i32) -> Result<SpriteDef> {
     let blend_key = (version >= 6).then(|| string(reader)).transpose()?;
     let lookup_name = (version >= 4).then(|| string(reader)).transpose()?;
     let frame_rate = (version >= 4).then(|| fixed(reader)).transpose()?;
-    let n = length(reader, "frames")?;
+    let frame_count = length(reader, "frames")?;
     let work_area = if version >= 5 {
         Some(WorkArea {
             start: length(reader, "work_area.start")?,
@@ -157,13 +171,9 @@ fn sprite(reader: &mut impl Read, version: i32) -> Result<SpriteDef> {
     } else {
         None
     };
-    let frames = (0..n)
-        .map(|i| {
-            frame(reader, version)
-                .map(Into::into)
-                .map_err(|e| e.at(format!("frames[{i}]")))
-        })
-        .collect::<Result<_>>()?;
+    let frames = records("frames", frame_count, || {
+        frame(reader, version).map(Into::into)
+    })?;
     Ok(SpriteDef {
         blend_key,
         lookup_name,
@@ -182,32 +192,24 @@ fn frame(reader: &mut impl Read, version: i32) -> Result<FrameDelta> {
         ..Default::default()
     };
     if flags.contains(FrameFlags::REMOVALS) {
-        delta.removals = (0..count(reader)?)
-            .map(|i| removal(reader).map_err(|e| e.at(format!("removals[{i}]"))))
-            .collect::<Result<_>>()?;
+        delta.removals = records("removals", count(reader)?, || removal(reader))?;
     }
     if flags.contains(FrameFlags::ADDITIONS) {
-        delta.additions = (0..count(reader)?)
-            .map(|i| addition(reader, version).map_err(|e| e.at(format!("additions[{i}]"))))
-            .collect::<Result<_>>()?;
+        delta.additions = records("additions", count(reader)?, || addition(reader, version))?;
     }
     if flags.contains(FrameFlags::MOVES) {
-        delta.moves = (0..count(reader)?)
-            .map(|i| move_object(reader).map_err(|e| e.at(format!("moves[{i}]"))))
-            .collect::<Result<_>>()?;
+        delta.moves = records("moves", count(reader)?, || move_object(reader))?;
     }
     if flags.contains(FrameFlags::LABEL) {
         delta.label = Some(string(reader)?);
     }
     if flags.contains(FrameFlags::COMMANDS) {
-        delta.commands = (0..reader.read_u8()?)
-            .map(|_| {
-                Ok(FrameCommand {
-                    name: string(reader)?,
-                    argument: string(reader)?,
-                })
+        delta.commands = records("commands", reader.read_u8()?.into(), || {
+            Ok(FrameCommand {
+                name: string(reader)?,
+                argument: string(reader)?,
             })
-            .collect::<Result<_>>()?;
+        })?;
     }
     Ok(delta)
 }

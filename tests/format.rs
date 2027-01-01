@@ -173,6 +173,21 @@ fn stream_and_document_have_distinct_end_checks() {
 }
 
 #[test]
+fn truncated_command_reports_the_exact_record() {
+    let mut pam = file(6);
+    frame(&mut pam).commands = ["first", "second"]
+        .map(|name| FrameCommand {
+            name: name.into(),
+            argument: "value".into(),
+        })
+        .into();
+    let mut data = encode(&pam);
+    data.pop();
+    let err = decode_pam_bytes(&data).unwrap_err().to_string();
+    assert!(err.contains("main_sprite: frames[0]: commands[1]"), "{err}");
+}
+
+#[test]
 fn target_specific_restrictions_do_not_strip_fields() {
     use ClientTarget::*;
     let mut p = file(6);
