@@ -1,423 +1,233 @@
-use crate::error::{Error, Result};
-use crate::types::*;
 use byteorder::{LE, WriteBytesExt};
 use std::io::Write;
 
+use crate::{
+    AddObject, FrameDelta, MoveObject, PAM_MAGIC, PamInfo, Result, SpriteDef, Transform, wire::*,
+};
+
+/// Validate before emitting the first byte, including field ranges, references
+/// and version-dependent fields. Consequently all narrowing conversions below
+/// operate on values already checked against their wire representation.
 pub fn encode_pam<W: Write>(pam: &PamInfo, writer: &mut W) -> Result<()> {
-    if !(1..=6).contains(&pam.version) {
-        return Err(Error::VersionOutOfRange(pam.version));
-    }
-
+    pam.validate()?;
     writer.write_u32::<LE>(PAM_MAGIC)?;
-    writer.write_u32::<LE>(pam.version as u32)?;
+    writer.write_i32::<LE>(pam.version)?;
     writer.write_u8(pam.frame_rate as u8)?;
-
-    for p in &pam.position {
-        writer.write_i16::<LE>(round_i16(*p * 20.0))?;
+    for p in pam.position {
+        write_twips(writer, p)?;
     }
-
-    for s in &pam.size {
-        writer.write_u16::<LE>(round_u16(*s * 20.0))?;
+    for s in pam.size {
+        writer.write_u16::<LE>((s * TWIPS).round() as u16)?;
     }
-
-    write_u16_len(pam.image.len(), "pam.image", writer)?;
-    for img in &pam.image {
-        write_image_info(img, writer, pam.version)?;
-    }
-
-    write_u16_len(pam.sprite.len(), "pam.sprite", writer)?;
-    for sprite in &pam.sprite {
-        write_sprite_info(sprite, writer, pam.version)?;
-    }
-
-    if pam.version > 3 {
-        let has_main = pam.main_sprite.is_some();
-        writer.write_u8(if has_main { 1 } else { 0 })?;
-        if let Some(main_sprite) = &pam.main_sprite {
-            write_sprite_info(main_sprite, writer, pam.version)?;
+    length(writer, pam.images.len())?;
+    for image in &pam.images {
+        string(writer, &image.name)?;
+        if let Some(size) = image.size {
+            for side in size {
+                writer.write_i16::<LE>(side as i16)?;
+            }
         }
+        transform(writer, image.transform, true)?;
+    }
+    length(writer, pam.sprites.len())?;
+    for def in &pam.sprites {
+        sprite(writer, def, pam.version)?;
+    }
+    if pam.version >= 4 {
+        writer.write_u8(u8::from(pam.main_sprite.is_some()))?;
+    }
+    if let Some(main) = &pam.main_sprite {
+        sprite(writer, main, pam.version)?;
+    }
+    Ok(())
+}
+
+fn length(writer: &mut impl Write, n: usize) -> Result<()> {
+    writer.write_i16::<LE>(n as i16)?;
+    Ok(())
+}
+
+fn count(writer: &mut impl Write, n: usize) -> Result<()> {
+    if n >= usize::from(EXTENDED) {
+        writer.write_u8(EXTENDED)?;
+        length(writer, n)?;
     } else {
-        let main_sprite = pam
-            .main_sprite
-            .as_ref()
-            .ok_or(Error::MissingRequiredField {
-                field: "main_sprite",
-            })?;
-        write_sprite_info(main_sprite, writer, pam.version)?;
-    }
-
-    Ok(())
-}
-
-fn round_i16(value: f64) -> i16 {
-    value.round() as i16
-}
-
-fn round_u16(value: f64) -> u16 {
-    value.round() as u16
-}
-
-fn round_i32(value: f64) -> i32 {
-    value.round() as i32
-}
-
-fn write_u8_count<W: Write>(count: usize, field: &'static str, writer: &mut W) -> Result<()> {
-    if count > u8::MAX as usize {
-        return Err(Error::ValueOutOfRange {
-            field,
-            value: count as i64,
-        });
-    }
-    writer.write_u8(count as u8)?;
-    Ok(())
-}
-
-fn write_u16_len<W: Write>(count: usize, field: &'static str, writer: &mut W) -> Result<()> {
-    if count > u16::MAX as usize {
-        return Err(Error::ValueOutOfRange {
-            field,
-            value: count as i64,
-        });
-    }
-    writer.write_u16::<LE>(count as u16)?;
-    Ok(())
-}
-
-fn write_variant_count<W: Write>(count: usize, field: &'static str, writer: &mut W) -> Result<()> {
-    if count < 255 {
-        writer.write_u8(count as u8)?;
-    } else {
-        writer.write_u8(255)?;
-        write_u16_len(count, field, writer)?;
+        writer.write_u8(n as u8)?;
     }
     Ok(())
 }
 
-fn write_string_by_u16<W: Write>(s: &str, writer: &mut W) -> Result<()> {
-    let bytes = s.as_bytes();
-    if bytes.len() > u16::MAX as usize {
-        return Err(Error::ValueOutOfRange {
-            field: "string.length",
-            value: bytes.len() as i64,
-        });
-    }
-    writer.write_u16::<LE>(bytes.len() as u16)?;
-    writer.write_all(bytes)?;
+fn string(writer: &mut impl Write, s: &str) -> Result<()> {
+    length(writer, s.len())?;
+    writer.write_all(s.as_bytes())?;
     Ok(())
 }
 
-fn write_image_info<W: Write>(img: &ImageInfo, writer: &mut W, version: i32) -> Result<()> {
-    write_string_by_u16(&img.name, writer)?;
+fn write_twips(writer: &mut impl Write, v: f64) -> Result<()> {
+    writer.write_i16::<LE>((v * TWIPS).round() as i16)?;
+    Ok(())
+}
 
-    if version >= 4 {
-        let size = img.size.ok_or(Error::MissingRequiredField {
-            field: "image.size",
-        })?;
-        writer.write_i16::<LE>(size[0] as i16)?;
-        writer.write_i16::<LE>(size[1] as i16)?;
-    }
-
-    if version == 1 {
-        if img.transform.len() != 3 {
-            return Err(Error::InvalidTransform {
-                field: "image.transform",
-                expected: "3 values for PAM v1",
-                actual: img.transform.len(),
-            });
+fn transform(writer: &mut impl Write, t: Transform, image: bool) -> Result<()> {
+    let [tx, ty] = match t {
+        Transform::Translation(v) => v,
+        Transform::Rotation([angle, tx, ty]) => {
+            writer.write_i16::<LE>((angle * ANGLE).round() as i16)?;
+            [tx, ty]
         }
-        let (angle, tx, ty) = (img.transform[0], img.transform[1], img.transform[2]);
-        writer.write_i16::<LE>(round_i16(angle * 1000.0))?;
-        writer.write_i16::<LE>(round_i16(tx * 20.0))?;
-        writer.write_i16::<LE>(round_i16(ty * 20.0))?;
-    } else {
-        let t = &img.transform;
-        if t.len() != 6 {
-            return Err(Error::InvalidTransform {
-                field: "image.transform",
-                expected: "6 values for PAM v2+",
-                actual: t.len(),
-            });
+        Transform::Matrix([a, b, c, d, tx, ty]) => {
+            let scale = if image { IMAGE_MATRIX } else { FIXED };
+            for v in [a, c, b, d] {
+                writer.write_i32::<LE>((v * scale).round() as i32)?;
+            }
+            [tx, ty]
         }
-        let (a, b, c, d, tx, ty) = (t[0], t[1], t[2], t[3], t[4], t[5]);
-        let matrix_rate = 1310720.0;
-
-        writer.write_i32::<LE>(round_i32(a * matrix_rate))?;
-        writer.write_i32::<LE>(round_i32(c * matrix_rate))?;
-        writer.write_i32::<LE>(round_i32(b * matrix_rate))?;
-        writer.write_i32::<LE>(round_i32(d * matrix_rate))?;
-        writer.write_i16::<LE>(round_i16(tx * 20.0))?;
-        writer.write_i16::<LE>(round_i16(ty * 20.0))?;
+    };
+    for v in [tx, ty] {
+        if image {
+            write_twips(writer, v)?;
+        } else {
+            writer.write_i32::<LE>((v * TWIPS).round() as i32)?;
+        }
     }
-
     Ok(())
 }
 
-fn write_sprite_info<W: Write>(sprite: &SpriteInfo, writer: &mut W, version: i32) -> Result<()> {
-    if version >= 4 {
-        let name = sprite.name.as_deref().ok_or(Error::MissingRequiredField {
-            field: "sprite.name",
-        })?;
-        write_string_by_u16(name, writer)?;
-        if version >= 6 {
-            write_string_by_u16("", writer)?;
-        }
-        let frame_rate = sprite.frame_rate.ok_or(Error::MissingRequiredField {
-            field: "sprite.frame_rate",
-        })?;
-        writer.write_i32::<LE>(round_i32(frame_rate * 65536.0))?;
+fn sprite(writer: &mut impl Write, sprite: &SpriteDef, version: i32) -> Result<()> {
+    if let Some(key) = &sprite.blend_key {
+        string(writer, key)?;
     }
-
-    write_u16_len(sprite.frame.len(), "sprite.frame", writer)?;
-
-    if version >= 5 {
-        let work_area = sprite.work_area.ok_or(Error::MissingRequiredField {
-            field: "sprite.work_area",
-        })?;
-        writer.write_i16::<LE>(work_area[0] as i16)?;
-        writer.write_i16::<LE>(work_area[1] as i16)?;
+    if let Some(name) = &sprite.lookup_name {
+        string(writer, name)?;
     }
-
-    for frame in &sprite.frame {
-        write_frame_info(frame, writer, version)?;
+    if let Some(rate) = sprite.frame_rate {
+        writer.write_i32::<LE>((rate * FIXED).round() as i32)?;
     }
-
+    length(writer, sprite.frames.len())?;
+    if let Some(area) = sprite.work_area {
+        length(writer, area.start)?;
+        length(writer, area.span)?;
+    }
+    for delta in &sprite.frames {
+        frame(writer, delta, version)?;
+    }
     Ok(())
 }
 
-fn write_frame_info<W: Write>(frame: &FrameInfo, writer: &mut W, version: i32) -> Result<()> {
+fn frame(writer: &mut impl Write, frame: &FrameDelta, version: i32) -> Result<()> {
     let mut flags = FrameFlags::empty();
-    if !frame.remove.is_empty() {
-        flags |= FrameFlags::REMOVES;
-    }
-    if !frame.append.is_empty() {
-        flags |= FrameFlags::ADDS;
-    }
-    if !frame.change.is_empty() {
-        flags |= FrameFlags::MOVES;
-    }
-    if frame.label.is_some() {
-        flags |= FrameFlags::FRAME_NAME;
-    }
-    if frame.stop {
-        flags |= FrameFlags::STOP;
-    }
-    if !frame.command.is_empty() {
-        flags |= FrameFlags::COMMANDS;
-    }
-
+    flags.set(FrameFlags::REMOVALS, !frame.removals.is_empty());
+    flags.set(FrameFlags::ADDITIONS, !frame.additions.is_empty());
+    flags.set(FrameFlags::MOVES, !frame.moves.is_empty());
+    flags.set(FrameFlags::LABEL, frame.label.is_some());
+    flags.set(FrameFlags::STOP, frame.stop);
+    flags.set(FrameFlags::COMMANDS, !frame.commands.is_empty());
     writer.write_u8(flags.bits())?;
-
-    if flags.contains(FrameFlags::REMOVES) {
-        let count = frame.remove.len();
-        write_variant_count(count, "frame.remove", writer)?;
-        for rem in &frame.remove {
-            write_removes_info(rem, writer)?;
+    if !frame.removals.is_empty() {
+        count(writer, frame.removals.len())?;
+        for removal in &frame.removals {
+            object_index(writer, removal.object_index, OBJECT_INDEX_MASK, 0)?;
         }
     }
-
-    if flags.contains(FrameFlags::ADDS) {
-        let count = frame.append.len();
-        write_variant_count(count, "frame.append", writer)?;
-        for add in &frame.append {
-            write_adds_info(add, writer, version)?;
+    if !frame.additions.is_empty() {
+        count(writer, frame.additions.len())?;
+        for object in &frame.additions {
+            addition(writer, object, version)?;
         }
     }
-
-    if flags.contains(FrameFlags::MOVES) {
-        let count = frame.change.len();
-        write_variant_count(count, "frame.change", writer)?;
-        for change in &frame.change {
-            write_moves_info(change, writer, version)?;
+    if !frame.moves.is_empty() {
+        count(writer, frame.moves.len())?;
+        for movement in &frame.moves {
+            move_object(writer, movement)?;
         }
     }
-
     if let Some(label) = &frame.label {
-        write_string_by_u16(label, writer)?;
+        string(writer, label)?;
     }
-
-    if flags.contains(FrameFlags::COMMANDS) {
-        let count = frame.command.len();
-        write_u8_count(count, "frame.command", writer)?;
-        for cmd in &frame.command {
-            write_string_by_u16(&cmd[0], writer)?;
-            write_string_by_u16(&cmd[1], writer)?;
+    if !frame.commands.is_empty() {
+        writer.write_u8(frame.commands.len() as u8)?;
+        for cmd in &frame.commands {
+            string(writer, &cmd.name)?;
+            string(writer, &cmd.argument)?;
         }
-    }
-
-    Ok(())
-}
-
-fn write_removes_info<W: Write>(info: &RemovesInfo, writer: &mut W) -> Result<()> {
-    if info.index >= 2047 {
-        writer.write_u16::<LE>(2047)?;
-        writer.write_i32::<LE>(info.index)?;
-    } else {
-        writer.write_u16::<LE>(info.index as u16)?;
     }
     Ok(())
 }
 
-fn write_adds_info<W: Write>(info: &AddsInfo, writer: &mut W, version: i32) -> Result<()> {
-    // num encoding
-    // num & 2047 = index
-    // num & 32768 = sprite (bool)
-    // num & 16384 = additive (bool)
-    // num & 8192 = has preload_frame
-    // num & 4096 = has name
-    // num & 2048 = has time_scale
-
-    let mut num = 0u16;
-    let large_index = info.index >= 2047;
-
-    if large_index {
-        num |= 2047;
+fn object_index(writer: &mut impl Write, index: i32, mask: u16, flags: u16) -> Result<()> {
+    if index >= i32::from(mask) {
+        writer.write_u16::<LE>(flags | mask)?;
+        writer.write_i32::<LE>(index)?;
     } else {
-        num |= info.index as u16;
+        writer.write_u16::<LE>(flags | index as u16)?;
     }
-
-    if info.sprite {
-        num |= 32768;
-    }
-    if info.additive {
-        num |= 16384;
-    }
-    if info.preload_frame != 0 {
-        num |= 8192;
-    }
-
-    if info.name.is_some() {
-        num |= 4096;
-    }
-    if (info.time_scale - 1.0).abs() > 0.0001 {
-        num |= 2048;
-    }
-
-    writer.write_u16::<LE>(num)?;
-
-    if large_index {
-        writer.write_i32::<LE>(info.index)?;
-    }
-
-    // Resource
-    if version >= 6 && info.resource >= 255 {
-        if info.resource > u16::MAX as u32 {
-            return Err(Error::ValueOutOfRange {
-                field: "append.resource",
-                value: info.resource as i64,
-            });
-        }
-        writer.write_u8(255)?;
-        writer.write_u16::<LE>(info.resource as u16)?;
-    } else {
-        if info.resource > u8::MAX as u32 {
-            return Err(Error::ValueOutOfRange {
-                field: "append.resource",
-                value: info.resource as i64,
-            });
-        }
-        writer.write_u8((info.resource & 0xFF) as u8)?;
-    }
-
-    if (num & 8192) != 0 {
-        writer.write_i16::<LE>(info.preload_frame as i16)?;
-    }
-
-    if let Some(name) = &info.name {
-        write_string_by_u16(name, writer)?;
-    }
-
-    if (num & 2048) != 0 {
-        writer.write_i32::<LE>(round_i32(info.time_scale as f64 * 65536.0))?;
-    }
-
     Ok(())
 }
 
-fn write_moves_info<W: Write>(info: &MovesInfo, writer: &mut W, _version: i32) -> Result<()> {
-    // num7 encoding
-    // num & 1023 = index
-    // Flags
-
-    let mut num = 0u16;
-    let large_index = info.index >= 1023;
-    if large_index {
-        num |= 1023;
+fn addition(writer: &mut impl Write, addition: &AddObject, version: i32) -> Result<()> {
+    let mut flags = AddFlags::empty();
+    let scale = (addition.time_scale * FIXED).round() as i32;
+    flags.set(AddFlags::SPRITE, addition.is_sprite);
+    flags.set(AddFlags::ADDITIVE, addition.additive);
+    flags.set(AddFlags::PRELOAD_FRAMES, addition.preload_frames != 0);
+    flags.set(AddFlags::INSTANCE_NAME, addition.instance_name.is_some());
+    flags.set(AddFlags::TIME_SCALE, scale != FIXED as i32);
+    object_index(
+        writer,
+        addition.object_index,
+        OBJECT_INDEX_MASK,
+        flags.bits(),
+    )?;
+    if version >= 6 && addition.resource_index >= u32::from(EXTENDED) {
+        writer.write_u8(EXTENDED)?;
+        writer.write_u16::<LE>(addition.resource_index as u16)?;
     } else {
-        num |= info.index as u16;
+        writer.write_u8(addition.resource_index as u8)?;
     }
-
-    let mut flags = MoveFlags::empty();
-
-    if info.transform.len() >= 6 {
-        flags |= MoveFlags::MATRIX;
-    } else if info.transform.len() >= 3 && info.transform[0].abs() > f64::EPSILON {
-        // Use f64::EPSILON instead of a hardcoded 0.00001 to avoid silently
-        // dropping near-zero rotations.
-        flags |= MoveFlags::ROTATE;
+    if addition.preload_frames != 0 {
+        writer.write_i16::<LE>(addition.preload_frames as i16)?;
     }
-
-    if info.source_rectangle.is_some() {
-        flags |= MoveFlags::SRC_RECT;
+    if let Some(name) = &addition.instance_name {
+        string(writer, name)?;
     }
-    if info.color.is_some() {
-        flags |= MoveFlags::COLOR;
+    if flags.contains(AddFlags::TIME_SCALE) {
+        writer.write_i32::<LE>(scale)?;
     }
-    if info.sprite_frame_number.is_some() {
-        flags |= MoveFlags::ANIM_FRAME_NUM;
-    }
-    flags |= MoveFlags::LONG_COORDS;
+    Ok(())
+}
 
-    let len = info.transform.len();
-    let tx_raw = if len >= 2 {
-        info.transform[len - 2]
-    } else {
-        0.0
-    };
-    let ty_raw = if len >= 2 {
-        info.transform[len - 1]
-    } else {
-        0.0
-    };
-
-    num |= flags.bits();
-
-    writer.write_u16::<LE>(num)?;
-
-    if large_index {
-        writer.write_i32::<LE>(info.index)?;
-    }
-
-    if flags.contains(MoveFlags::MATRIX) {
-        writer.write_i32::<LE>(round_i32(info.transform[0] * 65536.0))?;
-        writer.write_i32::<LE>(round_i32(info.transform[2] * 65536.0))?;
-        writer.write_i32::<LE>(round_i32(info.transform[1] * 65536.0))?;
-        writer.write_i32::<LE>(round_i32(info.transform[3] * 65536.0))?;
-    } else if flags.contains(MoveFlags::ROTATE) {
-        writer.write_i16::<LE>(round_i16(info.transform[0] * 1000.0))?;
-    }
-
-    writer.write_i32::<LE>(round_i32(tx_raw * 20.0))?;
-    writer.write_i32::<LE>(round_i32(ty_raw * 20.0))?;
-
-    if flags.contains(MoveFlags::SRC_RECT)
-        && let Some(sr) = &info.source_rectangle
-    {
-        for v in [sr.position[0], sr.position[1], sr.size[0], sr.size[1]] {
-            writer.write_i16::<LE>(round_i16(v * 20.0))?;
+fn move_object(writer: &mut impl Write, movement: &MoveObject) -> Result<()> {
+    // Current game assets use long translations even when both would fit i16.
+    let mut flags = MoveFlags::LONG_COORDS;
+    flags.set(
+        MoveFlags::MATRIX,
+        matches!(movement.transform, Transform::Matrix(_)),
+    );
+    flags.set(
+        MoveFlags::ROTATION,
+        matches!(movement.transform, Transform::Rotation(_)),
+    );
+    flags.set(
+        MoveFlags::SOURCE_RECTANGLE,
+        movement.source_rectangle.is_some(),
+    );
+    flags.set(MoveFlags::COLOR, movement.color.is_some());
+    flags.set(
+        MoveFlags::ANIMATION_FRAME_OVERRIDE,
+        movement.animation_frame_override.is_some(),
+    );
+    object_index(writer, movement.object_index, MOVE_INDEX_MASK, flags.bits())?;
+    transform(writer, movement.transform, false)?;
+    if let Some(rect) = movement.source_rectangle {
+        for v in rect.position.into_iter().chain(rect.size) {
+            write_twips(writer, v)?;
         }
     }
-
-    if flags.contains(MoveFlags::COLOR)
-        && let Some(c) = &info.color
-    {
-        for v in c {
-            writer.write_u8(round_u16(*v * 255.0) as u8)?;
-        }
+    if let Some(c) = movement.color {
+        writer.write_all(&c.map(|v| (v * 255.).round() as u8))?;
     }
-
-    if let Some(sprite_frame_number) = info.sprite_frame_number {
-        writer.write_i16::<LE>(sprite_frame_number as i16)?;
+    if let Some(n) = movement.animation_frame_override {
+        writer.write_i16::<LE>(n as i16)?;
     }
-
     Ok(())
 }

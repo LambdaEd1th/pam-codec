@@ -1,87 +1,104 @@
 # pam-codec
 
-`pam-codec` is a Rust library for reading and writing PopCap/PvZ2 PAM animation files.
-
-PAM (PopCap Animation) is the binary animation format used in Plants vs. Zombies 2
-for character animations, UI effects, and other sprite-based visuals.
-
-## Features
-
-- **Decode** PAM binary files into strongly-typed Rust structs (`decode_pam`)
-- **Encode** Rust structs back to PAM binary format (`encode_pam`)
-- Supports all PAM versions (v1 through v6)
-- Serde `Serialize` / `Deserialize` on all types for JSON round-trip
-- Custom error type (`Error`) with `thiserror`, no `anyhow`
-- Minimal dependencies: `serde`, `byteorder`, `thiserror`, `bitflags`
-
-## Installation
+Read, edit and write PopCap Animation (PAM) versions 1–6 in pure Rust.
+The crate has no renderer, UI or game runtime dependency.
 
 ```toml
 [dependencies]
-pam-codec = { git = "https://github.com/LambdaEd1th/pam-codec" }
+pam-codec = { git = "https://github.com/LambdaEd1th/pam-codec.git", version = "0.2" }
 ```
 
-## Usage
-
-### Decode
+## Read and write
 
 ```rust
-use std::fs;
-use pam_codec::decode_pam;
+use pam_codec::{decode_pam_bytes, encode_pam, ClientTarget};
 
-let mut file = fs::File::open("animation.pam")?;
-let pam = decode_pam(&mut file)?;
-println!("Version: {}, sprites: {}", pam.version, pam.sprite.len());
+fn edit(bytes: &[u8]) -> pam_codec::Result<Vec<u8>> {
+    let mut pam = decode_pam_bytes(bytes)?;
+    if let Some(main) = &mut pam.main_sprite {
+        for label in main.label_ranges() {
+            println!("{} {}..={}", label.name, label.begin, label.end);
+        }
+        if let Some(frame) = main.frame_mut(0) {
+            frame.label = Some("intro".into());
+        }
+    }
+    pam.validate_for(ClientTarget::International)?;
+    let mut output = Vec::new();
+    encode_pam(&pam, &mut output)?;
+    Ok(output)
+}
 ```
 
-### Encode
+Use `decode_pam_bytes` for a complete file. It rejects trailing data.
+`decode_pam(&mut reader)` consumes one animation from a stream.
+`encode_pam` validates the document before writing. It keeps zero-angle
+rotations distinct from translations and uses long coordinates for moves.
+Input using short coordinates can be rewritten with a different byte layout.
 
-```rust
-use std::fs;
-use pam_codec::encode_pam;
+## Animation model
 
-let mut file = fs::File::create("output.pam")?;
-encode_pam(&pam, &mut file)?;
+- `PamInfo` contains `images`, `sprites` and an optional `main_sprite`.
+  If the main timeline is absent, `lookup_sprite("")` tries the last
+  case-insensitive match for `main` and falls back to the first sprite.
+- `SpriteDef` stores `lookup_name` and `frame_rate` from v4 onward.
+  Version 6 adds a separate `blend_key` **before** the lookup name.
+  `display_name()` prefers a nonempty blend key.
+- `WorkArea { start, span }` is present from v5. Both endpoints are included.
+  A span of zero covers one frame. Call `insert` or `remove` with the original
+  frame count when changing a timeline.
+- `FrameDelta` applies `removals`, `additions` and `moves` in order. An
+  `object_index` addresses a live instance. An addition selects an image or
+  sprite by `is_sprite` and `resource_index`. Cloning shares immutable frame
+  records. Use `SpriteDef::frame_mut` to change a single frame.
+- `label_ranges()` returns inclusive ranges in frame order. Lookup keeps
+  the first case-insensitive occurrence and follows the client's adjacent
+  label rule. The `stop` flag independently controls playback.
+- `Transform` stores translation, rotation or matrix values inline. Use
+  `matrix()` for images and `move_matrix(version)` for moves, including
+  the reversed rotation sign in v2.
+- `parse_image_reference("add$leaf[2]|IMAGE_LEAF")` yields the file name
+  `leaf`, the resource name `IMAGE_LEAF` and an additive blend flag. Keep
+  `ImageDef::name` unchanged to preserve the original reference.
+
+## Validation and text interchange
+
+After deserializing with Serde, call `PamInfo::validate()` for binary limits,
+references and cycles. Version 0.2 uses the new field names exclusively.
+Work areas use named fields. Commands retain order, spelling and arguments.
+
+```json
+{
+  "blend_key": "body",
+  "lookup_name": "main",
+  "frame_rate": 30.0,
+  "work_area": { "start": 0, "span": 0 },
+  "frames": [
+    { "label": "intro", "commands": [{ "name": "event", "argument": "ready" }] }
+  ]
+}
 ```
 
-### JSON round-trip
+`validate_for` also checks the selected PvZ2 reader. For previously validated
+data, `ClientTarget::check_limits` checks only the additional rules.
 
-All types implement `serde::Serialize` and `serde::Deserialize`:
+| Target | Additional restrictions |
+| --- | --- |
+| `International` | No source rectangles in any version. No resource index 255 in v1–5 |
+| `China` | Same restrictions and 1–10,000 frames per sprite |
+| `ChinaSeedPreview` | Chinese limits, zero work-area start, no preload, unit time scale and absent or zero frame override |
 
-```rust
-let json = serde_json::to_string_pretty(&pam)?;
-let pam: PamInfo = serde_json::from_str(&json)?;
-```
+These checks cover observed loading constraints. They do not simulate game
+events, image loading or playback.
 
-## Data Model
+## Tests
 
-| Type | Description |
-|------|-------------|
-| `PamInfo` | Top-level file: version, frame_rate, position, size, images, sprites |
-| `ImageInfo` | Referenced image: name, optional size, v1 angle+translation or v2+ affine transform |
-| `SpriteInfo` | Animation layer: optional v4+ name/frame_rate/work_area, frames |
-| `FrameInfo` | Single frame: label, stop flag, commands, add/remove/move operations |
-| `RemovesInfo` | Remove an image/sprite from the display list |
-| `AddsInfo` | Add an image/sprite with transform, blending, timing |
-| `MovesInfo` | Modify an existing element: matrix/rotate, color, source rect |
-
-## Version History
-
-| Version | Key differences |
-|---------|----------------|
-| 1 | Image transforms stored as angle + translation (i16 angle / 1000) |
-| 2–3 | Image transforms stored as 4×i32 matrix (÷ 1310720) + i16 translation |
-| 4 | Per-sprite frame_rate, string names, size fields on images, optional main sprite |
-| 5 | Explicit work_area fields |
-| 6 | Extended resource index (u16), reserved empty string after sprite name |
+Run `cargo test --all-features` and
+`cargo clippy --all-targets --all-features -- -D warnings`.
+The integration tests compare the repository's `sample/` PAMs byte for byte.
+Set `PAM_CODEC_SAMPLE_DIR` to test another directory recursively.
+The package excludes the sample assets.
 
 ## License
 
-AGPL-3.0-or-later. See [LICENSE](LICENSE).
-
-## Test samples
-
-The `sample/` directory contains real PAM files and their texture PNGs used by
-the round-trip tests. It is kept with the repository for local and CI testing.
-Set `PAM_CODEC_SAMPLE_DIR` to run the test against another sample directory with
-the same layout.
+[AGPL-3.0-or-later](LICENSE).
